@@ -7,7 +7,13 @@ Provides high-level tools for I2V and T2V video generation via ComfyUI on Colab
 import json
 import os
 import sys
+import asyncio
 from typing import Any, Dict, Optional
+
+# Add orchestrator to path
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "orchestrator"))
+
+from colab_runtime import ColabRuntime, start_comfyui_on_colab
 
 # MCP SDK (will be installed via pip)
 try:
@@ -20,8 +26,9 @@ except ImportError:
 
 app = Server("antigravity-gpu-agent")
 
-# ComfyUI API endpoint (from Cloudflare Tunnel)
-COMFYUI_URL = os.getenv("COMFYUI_URL", "http://localhost:8188")
+# Global state
+_runtime: Optional[ColabRuntime] = None
+_comfyui_url: Optional[str] = None
 
 
 def load_workflow(workflow_path: str) -> Dict[str, Any]:
@@ -34,17 +41,135 @@ def submit_to_comfyui(workflow: Dict[str, Any]) -> Dict[str, Any]:
     """Submit workflow to ComfyUI API"""
     import urllib.request
     
+    if not _comfyui_url:
+        raise RuntimeError("ComfyUI not started. Call runtime_start first.")
+    
     payload = {"prompt": workflow}
     data = json.dumps(payload).encode("utf-8")
     
     req = urllib.request.Request(
-        f"{COMFYUI_URL}/prompt",
+        f"{_comfyui_url}/prompt",
         data=data,
         headers={"Content-Type": "application/json"},
     )
     
     with urllib.request.urlopen(req) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+@app.tool()
+async def runtime_start(gpu: str = "L4", session_name: str = "gpu-agent") -> list[TextContent]:
+    """
+    Start Colab GPU Runtime and ComfyUI
+    
+    Args:
+        gpu: GPU type (T4, L4, A100)
+        session_name: Unique session name
+    
+    Returns:
+        Runtime info and ComfyUI URL
+    """
+    global _runtime, _comfyui_url
+    
+    if _runtime and _runtime.state.value == "running":
+        return [
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    {
+                        "status": "already_running",
+                        "session_name": _runtime.session_name,
+                        "gpu": _runtime.gpu,
+                        "comfyui_url": _comfyui_url,
+                    },
+                    indent=2,
+                ),
+            )
+        ]
+    
+    try:
+        # Start Colab Runtime
+        _runtime = ColabRuntime(session_name=session_name, gpu=gpu)
+        runtime_info = _runtime.start()
+        
+        # Start ComfyUI on Colab
+        _comfyui_url = start_comfyui_on_colab(_runtime)
+        
+        return [
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    {
+                        "status": "running",
+                        "session_name": session_name,
+                        "gpu": gpu,
+                        "comfyui_url": _comfyui_url,
+                        "message": "Colab Runtime and ComfyUI started successfully",
+                    },
+                    indent=2,
+                ),
+            )
+        ]
+    except Exception as e:
+        return [
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    {
+                        "status": "error",
+                        "message": str(e),
+                    },
+                    indent=2,
+                ),
+            )
+        ]
+
+
+@app.tool()
+async def runtime_stop() -> list[TextContent]:
+    """
+    Stop Colab GPU Runtime and release resources
+    
+    Returns:
+        Stop status
+    """
+    global _runtime, _comfyui_url
+    
+    if not _runtime:
+        return [
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    {"status": "not_running", "message": "No runtime to stop"},
+                    indent=2,
+                ),
+            )
+        ]
+    
+    try:
+        _runtime.stop()
+        _runtime = None
+        _comfyui_url = None
+        
+        return [
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    {"status": "stopped", "message": "Runtime stopped successfully"},
+                    indent=2,
+                ),
+            )
+        ]
+    except Exception as e:
+        return [
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    {"status": "error", "message": str(e)},
+                    indent=2,
+                ),
+            )
+        ]
 
 
 @app.tool()
@@ -101,6 +226,7 @@ async def video_generate_i2v(
                     "status": "submitted",
                     "prompt_id": result.get("prompt_id"),
                     "message": f"I2V job submitted successfully. Prompt ID: {result.get('prompt_id')}",
+                    "note": "Remember to call runtime_stop after downloading artifacts to release GPU",
                 },
                 indent=2,
             ),
@@ -159,6 +285,7 @@ async def video_generate_t2v(
                     "status": "submitted",
                     "prompt_id": result.get("prompt_id"),
                     "message": f"T2V job submitted successfully. Prompt ID: {result.get('prompt_id')}",
+                    "note": "Remember to call runtime_stop after downloading artifacts to release GPU",
                 },
                 indent=2,
             ),
@@ -179,7 +306,7 @@ async def job_status(prompt_id: str) -> list[TextContent]:
     """
     import urllib.request
     
-    req = urllib.request.Request(f"{COMFYUI_URL}/history/{prompt_id}")
+    req = urllib.request.Request(f"{_comfyui_url}/history/{prompt_id}")
     
     with urllib.request.urlopen(req) as resp:
         history = json.loads(resp.read().decode("utf-8"))
@@ -231,7 +358,7 @@ async def artifact_download(prompt_id: str, output_dir: str = "./outputs") -> li
     os.makedirs(output_dir, exist_ok=True)
     
     # Get job history
-    req = urllib.request.Request(f"{COMFYUI_URL}/history/{prompt_id}")
+    req = urllib.request.Request(f"{_comfyui_url}/history/{prompt_id}")
     with urllib.request.urlopen(req) as resp:
         history = json.loads(resp.read().decode("utf-8"))
     
@@ -259,7 +386,7 @@ async def artifact_download(prompt_id: str, output_dir: str = "./outputs") -> li
                 subfolder = video.get("subfolder", "")
                 
                 # Download file
-                video_url = f"{COMFYUI_URL}/view?filename={filename}&subfolder={subfolder}"
+                video_url = f"{_comfyui_url}/view?filename={filename}&subfolder={subfolder}"
                 local_path = os.path.join(output_dir, filename)
                 
                 urllib.request.urlretrieve(video_url, local_path)
