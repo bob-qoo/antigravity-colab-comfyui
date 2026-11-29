@@ -1,0 +1,50 @@
+{
+  "1": {
+    "class_type": "MiniMaxH3Loader",
+    "inputs": {
+      "model_precision": "int8",
+      "weight_type": "base"
+    },
+    "_meta": {
+      "title": "MiniMax H3 Loader"
+    }
+  },
+  "2": {
+    "class_type": "MiniMaxH3TextEncode",
+    "inputs": {
+      "text": "cinematic architectural shot of modern aluminum windows and doors, slow camera push in, professional lighting, 8k, photorealistic",
+      "model": ["1", 0]
+    },
+    "_meta": {
+      "title": "MiniMax H3 Prompt"
+    }
+  },
+  "3": {
+    "class_type": "MiniMaxH3Sampler",
+    "inputs": {
+      "seed": 42,
+      "steps": 25,
+      "cfg": 4.5,
+      "duration": 8,
+      "resolution": "1920x1080",
+      "fps": 24,
+      "model": ["1", 0],
+      "positive": ["2", 0]
+    },
+    "_meta": {
+      "title": "MiniMax H3 Sampler"
+    }
+  },
+  "4": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": ["3", 0],
+      "filename_prefix": "output/t2v_video",
+      "format": "mp4",
+      "codec": "h264"
+    },
+    "_meta": {
+      "title": "Save Video"
+    }
+  }
+}
